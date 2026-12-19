@@ -102,7 +102,12 @@ int main(int argc, char ** argv) {
         std::vector<llama_token> big(1024);
         for (size_t i = 0; i < big.size(); ++i) big[i] = toks[i % N];
         const int m_only = getenv("TIME_M") ? atoi(getenv("TIME_M")) : 0;
-        for (int mm = 1; mm <= 4; ++mm) {
+        std::vector<int> ms_list = {1, 2, 3, 4};
+        if (const char * tl = getenv("TIME_LIST")) {
+            ms_list.clear();
+            for (const char * q = tl; *q; ) { ms_list.push_back(atoi(q)); while (*q && *q != ',') ++q; if (*q) ++q; }
+        }
+        for (int mm : ms_list) {
             if (m_only && mm != m_only) continue;
             llama_memory_clear(llama_get_memory(ctx), true);
             run(ctx, big, 0, 512, n_vocab, false);
@@ -110,7 +115,7 @@ int main(int argc, char ** argv) {
             for (; p < 512 + 32; p += mm) run(ctx, big, p, p + mm, n_vocab, true); // warm up
             const int64_t t0 = llama_time_us();
             int ns = 0;
-            for (const int pe = p + 252; p + mm <= pe; p += mm, ++ns) run(ctx, big, p, p + mm, n_vocab, true);
+            for (const int pe = p + std::max(252, 4*mm); p + mm <= pe; p += mm, ++ns) run(ctx, big, p, p + mm, n_vocab, true);
             const double ms = (llama_time_us() - t0)/1e3/ns;
             printf("M=%d: %.3f ms per step, %.3f ms per token\n", mm, ms, ms/mm);
         }

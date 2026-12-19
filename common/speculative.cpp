@@ -2629,6 +2629,9 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         // consecutive accept rounds with low acceptance fraction (< 0.5)
         int n_low = 0;
+
+        // draft length limit with n_start > 0
+        int n_cap = 0;
     };
 
     std::vector<seq_info> sinfos;
@@ -2736,6 +2739,13 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         }
         result.resize(result.size() - n);
 
+        if (params.n_start > 0) {
+            if (sinfo.n_cap <= 0) {
+                sinfo.n_cap = params.n_start;
+            }
+            result.resize(std::min(result.size(), (size_t) sinfo.n_cap));
+        }
+
         // store length of drafted n-gram for later acceptance analysis
         sinfo.n_draft_last = result.size();
     }
@@ -2764,6 +2774,10 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         }
 
         auto & sinfo = sinfos[seq_id];
+
+        if (params.n_start > 0 && sinfo.n_draft_last > 0) {
+            sinfo.n_cap = n_accepted >= sinfo.n_draft_last ? std::min(params.n_max, 2*sinfo.n_cap + 1) : params.n_start;
+        }
 
         // compute acceptance fraction if we have a recorded draft length
         if (sinfo.n_draft_last > 0) {

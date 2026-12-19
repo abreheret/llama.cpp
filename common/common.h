@@ -387,6 +387,9 @@ struct common_params_speculative_ngram_mod {
 
     int32_t n_max = 64;
     int32_t n_min = 48;
+
+    // 0: draft n_max tokens; > 0: draft at most n_start tokens, double after each fully accepted draft
+    int32_t n_start = 0;
 };
 
 struct common_params_speculative_ngram_map {
@@ -434,7 +437,15 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        if (!needs_rs_seq) {
+            return 0u;
+        }
+
+        // short n-gram drafts roll back with the recurrent snapshots instead of a checkpoint
+        const bool ngram_start = ngram_mod.n_start > 0 &&
+            std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != types.end();
+
+        return ngram_start ? std::max<uint32_t>(draft.n_max, ngram_mod.n_start) : draft.n_max;
     }
 };
 

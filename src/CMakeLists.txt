@@ -73,6 +73,23 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 find_package(Threads REQUIRED)
 target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 
+# NemoChonk (Mistral 5 Nano) Metal decode engine, see nemo/nemo-engine.h
+if (APPLE AND GGML_METAL)
+    set(NEMO_DIR ${CMAKE_CURRENT_SOURCE_DIR}/nemo)
+    set(NEMO_INC ${CMAKE_CURRENT_BINARY_DIR}/nemo-src.inc)
+    add_custom_command(
+        OUTPUT  ${NEMO_INC}
+        COMMAND ${CMAKE_COMMAND} -DSRC_SHARED=${NEMO_DIR}/nemo-shared.h -DSRC_METAL=${NEMO_DIR}/nemo.metal -DOUT=${NEMO_INC}
+                -P ${NEMO_DIR}/embed.cmake
+        DEPENDS ${NEMO_DIR}/nemo-shared.h ${NEMO_DIR}/nemo.metal ${NEMO_DIR}/embed.cmake)
+    target_sources(llama PRIVATE nemo/nemo-engine.mm ${NEMO_INC})
+    # compiled as C++ in Objective-C++ mode (enable_language(OBJCXX) is not allowed in this directory)
+    set_source_files_properties(nemo/nemo-engine.mm PROPERTIES LANGUAGE CXX SKIP_UNITY_BUILD_INCLUSION ON
+        COMPILE_OPTIONS "-xobjective-c++;-fobjc-arc")
+    target_compile_definitions(llama PRIVATE LLAMA_NEMO_ENGINE)
+    target_link_libraries(llama PRIVATE "-framework Metal" "-framework Foundation")
+endif()
+
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_definitions(llama PRIVATE LLAMA_BUILD)

@@ -56,6 +56,10 @@ GGML_BACKEND_API void ggml_backend_metal_capture_next_compute(ggml_backend_t bac
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metal_reg(void);
 
+// the id<MTLBuffer> that holds the data of a tensor (or of the tensor a view points into) and the offset of
+// the data in it; NULL if the tensor is not in a Metal buffer (used by the NemoChonk decode engine)
+GGML_BACKEND_API void * ggml_backend_metal_tensor_mtl_buffer(const struct ggml_tensor * t, size_t * offs);
+
 #ifdef __cplusplus
 }
 #endif

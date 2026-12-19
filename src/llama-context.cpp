@@ -1,5 +1,10 @@
 #include "llama-context.h"
 
+#ifdef LLAMA_NEMO_ENGINE
+#include "nemo/nemo-engine.h"
+#include "llama-sampler.h"
+#endif
+
 #include "ggml.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
@@ -658,6 +663,16 @@ llama_context::llama_context(
         }
     }
 
+#ifdef LLAMA_NEMO_ENGINE
+    if (!model.no_alloc()) {
+        nemo = nemo_engine_init(model, cparams);
+        if (nemo && nemo_engine_check_mode(nemo) && cparams.cb_eval == nullptr) {
+            cparams.cb_eval           = nemo_engine_eval_cb;
+            cparams.cb_eval_user_data = nemo;
+        }
+    }
+#endif
+
     // Initialize the full vocabulary token ids for backend samplers.
     {
         const int n_vocab = model.vocab.n_tokens();
@@ -677,6 +692,11 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+#ifdef LLAMA_NEMO_ENGINE
+    nemo_engine_free(nemo);
+    nemo = nullptr;
+#endif
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -2096,8 +2116,8 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
-    if (mctx && !mctx->apply()) {
+llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, bool applied) {
+    if (mctx && !applied && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
@@ -2437,7 +2457,28 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+#ifdef LLAMA_NEMO_ENGINE
+// LLAMA_NEMO_PROF: wall time of llama_context::decode per context
+struct nemo_decode_timer {
+    const llama_context * ctx; bool on; int64_t t0;
+    static inline std::map<const llama_context *, std::pair<double, int>> acc;
+    nemo_decode_timer(const llama_context * c, bool o) : ctx(c), on(o), t0(o ? ggml_time_us() : 0) {}
+    ~nemo_decode_timer() {
+        if (!on) return;
+        auto & a = acc[ctx];
+        a.first += (ggml_time_us() - t0)*1e-3;
+        if (++a.second % 128 == 0) {
+            fprintf(stderr, "nemo: llama_context %p: %d decode calls, %.3f ms per call\n", (const void *) ctx, a.second, a.first/a.second);
+        }
+    }
+};
+#endif
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+#ifdef LLAMA_NEMO_ENGINE
+    static const bool nemo_prof = getenv("LLAMA_NEMO_PROF") != nullptr;
+    nemo_decode_timer nemo_timer(this, nemo_prof && nemo != nullptr);
+#endif
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2686,7 +2727,130 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+#ifdef LLAMA_NEMO_ENGINE
+        // steps of 1 to 4 tokens on the NemoChonk Metal decode engine, the graph runs when it declines
+        bool nemo_applied = false;
+        if (nemo && getenv("LLAMA_NEMO_PROF")) {
+            static int n_log = 0;
+            if (n_log++ < 12) {
+                fprintf(stderr, "nemo hook: ctx %p n_tokens %u n_outputs %d logits %d samplers %d embd_row %d state_row %d nextn %d dev %d embd_nextn %d pool %d\n",
+                        (void *) this, ubatch.n_tokens, (int) n_outputs, logits.data != nullptr, (int) has_samplers, (int) has_embd_row,
+                        (int) has_state_row, (int) cparams.embeddings_nextn, (int) write_h_nextn, embd_nextn.data != nullptr, (int) cparams.pooling_type);
+            }
+        }
+        if (nemo && ubatch.token) {
+            nemo_engine_observe(nemo, ubatch.token, (int) ubatch.n_tokens);
+        }
+        const ggml_tensor * nemo_h_in = has_state_row && cparams.ctx_state_src ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr;
+        // backend sampling of an MTP draft: a single top-k sampler, its candidates are taken from the engine logits
+        int32_t nemo_top_k = 0;
+        if (nemo && has_samplers && nemo_engine_is_mtp(nemo)) {
+            nemo_top_k = -1;
+            for (const auto & entry : sampling.samplers) {
+                const int32_t k = llama_sampler_chain_n(entry.second) == 1 ? llama_sampler_top_k_get_k(llama_sampler_chain_get(entry.second, 0)) : -1;
+                if (k <= 0 || k > 256 || (nemo_top_k > 0 && k != nemo_top_k)) {
+                    nemo_top_k = -1;
+                    break;
+                }
+                nemo_top_k = k;
+            }
+        }
+        if (nemo && ubatch.n_tokens <= 4 && (logits.data || n_outputs == 0 || nemo_top_k > 0) && (!has_samplers || nemo_top_k > 0) && !has_embd_row &&
+            (nemo_engine_is_mtp(nemo) ? (nemo_h_in != nullptr || ubatch.embd_state != nullptr) : !has_state_row) && (!cparams.embeddings_nextn || write_h_nextn || embd_nextn.data) &&
+            cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens &&
+            std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; })) {
+            if (!mctx->apply()) {
+                LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+                return -3;
+            }
+            nemo_applied = true;
+
+            // all pending GPU work (an earlier graph) has to finish before the engine reads the memory
+            synchronize();
+
+            float * logits_out = logits.data ? logits.data + n_outputs_prev*n_vocab : nullptr;
+            bool done = false;
+            if (nemo_engine_check_mode(nemo)) {
+                if (nemo_engine_snapshot(nemo, ubatch, mctx.get())) {
+                    const auto * res_ref = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status, true);
+                    if (res_ref) {
+                        synchronize();
+                        std::vector<float> ref((size_t) std::max<int64_t>(n_outputs, 1)*n_vocab);
+                        if (n_outputs > 0 && res_ref->get_logits()) {
+                            ggml_backend_tensor_get(res_ref->get_logits(), ref.data(), 0, (size_t) n_outputs*n_vocab*sizeof(float));
+                        }
+                        nemo_engine_restore(nemo);
+                        done = nemo_engine_decode(nemo, ubatch, mctx.get(), logits_out, nullptr);
+                        if (done) {
+                            nemo_engine_compare(nemo, ref.data(), (int) n_outputs);
+                        } else if (n_outputs > 0) {
+                            memcpy(logits_out, ref.data(), (size_t) n_outputs*n_vocab*sizeof(float));
+                            done = true;
+                        }
+                    }
+                }
+            } else {
+                // the normalized head input for an MTP draft: device rows, or host rows
+                // masked host rows exist only for outputs
+                const bool nextn_host = cparams.embeddings_nextn && !write_h_nextn && (!cparams.embeddings_nextn_masked || n_outputs > 0);
+                std::vector<float> h_host(nextn_host ? (size_t) ubatch.n_tokens*hparams.n_embd_nextn() : 0);
+                done = nemo_engine_decode(nemo, ubatch, mctx.get(), logits_out, nextn_host ? h_host.data() : nullptr,
+                        write_h_nextn ? h_nextn_dev : nullptr, ubatch.data->batch_idxs.data(), nemo_h_in);
+                if (done && nextn_host) {
+                    const uint32_t n_embd = hparams.n_embd_nextn();
+                    if (cparams.embeddings_nextn_masked) {
+                        int64_t j = 0;
+                        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                            if (ubatch.output[i]) {
+                                memcpy(embd_nextn.data + (n_outputs_prev + j)*n_embd, h_host.data() + (size_t) i*n_embd, n_embd*sizeof(float));
+                                j++;
+                            }
+                        }
+                    } else {
+                        memcpy(embd_nextn.data + n_tokens_prev*n_embd, h_host.data(), (size_t) ubatch.n_tokens*n_embd*sizeof(float));
+                        const auto & batch_idxs = ubatch.data->batch_idxs;
+                        embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
+                    }
+                }
+            }
+            if (done && nemo_top_k > 0) {
+                // candidates of each output: the top-k logits, in decreasing order (as the backend top-k sampler)
+                std::vector<std::pair<float, int32_t>> best;
+                for (int64_t j = 0; j < n_outputs; ++j) {
+                    const float * row = nemo_engine_logits_row(nemo, (int) j);
+                    best.assign(nemo_top_k, { -INFINITY, -1 });
+                    for (int32_t v = 0; v < n_vocab; ++v) {
+                        if (row[v] > best.back().first) {
+                            best.back() = { row[v], v };
+                            for (int32_t q = nemo_top_k - 1; q > 0 && best[q].first > best[q - 1].first; --q) {
+                                std::swap(best[q], best[q - 1]);
+                            }
+                        }
+                    }
+                    const int64_t r = n_outputs_prev + j;
+                    for (int32_t q = 0; q < nemo_top_k; ++q) {
+                        if (sampling.logits.has_data())     sampling.logits.data[r*n_vocab + q]     = best[q].first;
+                        if (sampling.candidates.has_data()) sampling.candidates.data[r*n_vocab + q] = best[q].second;
+                    }
+                    if (r < (int64_t) sampling.logits_count.size())     sampling.logits_count[r]     = nemo_top_k;
+                    if (r < (int64_t) sampling.candidates_count.size()) sampling.candidates_count[r] = nemo_top_k;
+                    if (r < (int64_t) sampling.probs_count.size())      sampling.probs_count[r]      = 0;
+                }
+            }
+            if (done) {
+                n_outputs_prev += n_outputs;
+                n_tokens_prev  += ubatch.n_tokens;
+                continue;
+            }
+        }
+        if (cparams.n_rs_seq > 0 && model.arch == LLM_ARCH_NEMOCHONK && ubatch.n_seq_tokens <= cparams.n_rs_seq + 1) {
+            // the graph does not write the rollback snapshots of these ubatches (see build_recurrent_attn)
+            LLAMA_LOG_WARN("%s: ubatch of %u tokens on the graph: a rollback into it will be wrong\n", __func__, ubatch.n_seq_tokens);
+        }
+        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status, nemo_applied);
+#else
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+#endif
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module

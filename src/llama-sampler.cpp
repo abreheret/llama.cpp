@@ -1523,6 +1523,13 @@ static struct llama_sampler_i llama_sampler_top_k_i = {
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_top_k>,
 };
 
+int32_t llama_sampler_top_k_get_k(const struct llama_sampler * smpl) {
+    if (smpl == nullptr || smpl->iface != &llama_sampler_top_k_i) {
+        return -1;
+    }
+    return ((const llama_sampler_top_k *) smpl->ctx)->k;
+}
+
 struct llama_sampler * llama_sampler_init_top_k(int32_t k) {
     const bool is_empty = (k <= 0);
 

@@ -44,3 +44,6 @@ struct llama_sampler * llama_sampler_init_dry_testing(
         int32_t dry_allowed_length,
         int32_t dry_penalty_last_n,
         const std::vector<std::vector<llama_token>> & seq_breakers);
+
+// k of a top-k sampler, -1 for any other sampler
+int32_t llama_sampler_top_k_get_k(const struct llama_sampler * smpl);

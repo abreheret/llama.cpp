@@ -709,6 +709,16 @@ ggml_backend_t ggml_backend_metal_init(void) {
     return backend;
 }
 
+void * ggml_backend_metal_tensor_mtl_buffer(const struct ggml_tensor * t, size_t * offs) {
+    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    if (buf == NULL || !ggml_backend_buffer_is_metal(buf)) {
+        return NULL;
+    }
+    struct ggml_metal_buffer_id bid = ggml_metal_buffer_get_id((ggml_metal_buffer_t) buf->context, t);
+    *offs = bid.offs;
+    return bid.metal;
+}
+
 bool ggml_backend_is_metal(ggml_backend_t backend) {
     return backend != NULL && ggml_guid_matches(backend->guid, ggml_backend_metal_guid());
 }

@@ -298,8 +298,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il);
     }
 
-    // a rollback replays the kept tokens, the gdn op does not write state snapshots
-    GGML_ASSERT(cparams.n_rs_seq == 0);
+    // a rollback replays the kept tokens, the gdn op does not write state snapshots; NemoChonk writes the states of
+    // the ubatches that can be rolled back (up to n_rs_seq + 1 tokens) in its decode engine, the longer ones keep only
+    // their final state
+    GGML_ASSERT(cparams.n_rs_seq == 0 || model.arch == LLM_ARCH_NEMOCHONK);
 
     const auto    kv_head = inp->mctx->get_head();
     const int64_t n_seqs  = s->ne[3];

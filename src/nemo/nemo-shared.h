@@ -51,7 +51,8 @@ typedef uint32_t nemo_uint;
 #define NEMO_TS_P       2048
 
 // NEMO_W_MXFP4_SUM: one row of all the experts per threadgroup, y = sum_e ew[e] (W_e x_e) in expert order, pout[tg] = y^2
-enum { NEMO_W_Q8_0 = 0, NEMO_W_F32 = 1, NEMO_W_MXFP4 = 2, NEMO_W_MXFP4_SUM = 3 };
+// NEMO_W_Q6_K: 8 rows per threadgroup, ncols a multiple of 1024 and at most 4096, rows a multiple of 8
+enum { NEMO_W_Q8_0 = 0, NEMO_W_F32 = 1, NEMO_W_MXFP4 = 2, NEMO_W_MXFP4_SUM = 3, NEMO_W_Q6_K = 4 };
 enum { NEMO_ACT_NONE = 0, NEMO_ACT_RELU2 = 1 };
 
 // one matvec of a multi-matvec dispatch: y = act(W x) for nrows rows (per expert for MXFP4)

@@ -217,12 +217,21 @@ static bool nemo_w(nemo_engine * e, layer::w & w, const ggml_tensor * t) {
     w.nb2  = t->nb[2];
     w.cols = (uint32_t) t->ne[0];
     w.rows = (uint32_t) t->ne[1];
-    w.type = t->type == GGML_TYPE_Q8_0 ? NEMO_W_Q8_0 : t->type == GGML_TYPE_F32 ? NEMO_W_F32 : t->type == GGML_TYPE_MXFP4 ? NEMO_W_MXFP4 : -1;
+    w.type = t->type == GGML_TYPE_Q8_0 ? NEMO_W_Q8_0 : t->type == GGML_TYPE_F32 ? NEMO_W_F32 : t->type == GGML_TYPE_MXFP4 ? NEMO_W_MXFP4 :
+             t->type == GGML_TYPE_Q6_K ? NEMO_W_Q6_K : -1;
+    if (w.type == NEMO_W_Q6_K && (w.cols % 1024 != 0 || w.cols > 4096 || w.rows % 8 != 0)) {
+        w.type = -1;
+    }
     if (w.a == 0 || w.type < 0) {
         LLAMA_LOG_WARN("%s: unsupported tensor %s (type %s or not in a Metal buffer)\n", __func__, t->name, ggml_type_name(t->type));
         return false;
     }
     return true;
+}
+
+// weights read by the multi-matvec can be Q8_0, F32 or Q6_K; the other kernels read Q8_0
+static bool nemo_mv_type(const layer::w & w) {
+    return w.type == NEMO_W_Q8_0 || w.type == NEMO_W_F32 || w.type == NEMO_W_Q6_K;
 }
 
 static bool nemo_f32(nemo_engine * e, uint64_t & a, const ggml_tensor * t) {
@@ -303,7 +312,7 @@ nemo_engine * nemo_engine_init(const llama_model & model, const llama_cparams & 
     e->mtp = mtp;
     e->tok_embd = model.tok_embd;
     ok = ok && e->tok_embd->type == GGML_TYPE_Q8_0 && ggml_backend_buffer_is_host(e->tok_embd->buffer);
-    ok = ok && nemo_w(e, e->output, model.output) && e->output.type == NEMO_W_Q8_0;
+    ok = ok && nemo_w(e, e->output, model.output) && (e->output.type == NEMO_W_Q8_0 || (!mtp && e->output.type == NEMO_W_Q6_K));
     if (mtp) {
         const auto & n = model.layers[hp.n_layer()].nextn;
         ok = ok && nemo_w(e, e->eh_proj, n.eh_proj) && e->eh_proj.type == NEMO_W_Q8_0 && e->eh_proj.cols == 2*NEMO_N_EMBD;
@@ -331,8 +340,10 @@ nemo_engine * nemo_engine_init(const llama_model & model, const llama_cparams & 
         ok = ok && (mtp || (nemo_small(l.hc_attn_read, L.hc_attn_read, 3) && nemo_small(l.hc_attn_write, L.hc_attn_write, 3) &&
                    nemo_small(l.hc_attn_mix, L.hc_attn_mix, 9)));
         ok = ok && nemo_w(e, L.wq, l.wq) && nemo_w(e, L.wk, l.wk) && nemo_w(e, L.wv, l.wv) && nemo_w(e, L.wo, l.wo);
+        ok = ok && nemo_mv_type(L.wq) && nemo_mv_type(L.wk) && nemo_mv_type(L.wv) && L.wo.type == NEMO_W_Q8_0;
         if (L.recr) {
             ok = ok && nemo_w(e, L.wg, l.wg) && nemo_w(e, L.alpha, l.ssm_alpha) && nemo_w(e, L.beta, l.ssm_beta);
+            ok = ok && nemo_mv_type(L.wg) && nemo_mv_type(L.alpha) && nemo_mv_type(L.beta);
             ok = ok && nemo_f32(e, L.conv, l.ssm_conv1d) && nemo_f32(e, L.ssm_a, l.ssm_a) && nemo_f32(e, L.dt_b, l.ssm_dt_b) &&
                        nemo_f32(e, L.ssm_norm, l.ssm_norm);
             ok = ok && L.wq.rows == NEMO_GDP_OFF_K && L.wk.rows == NEMO_GDP_OFF_V - NEMO_GDP_OFF_K &&
@@ -343,7 +354,7 @@ nemo_engine * nemo_engine_init(const llama_model & model, const llama_cparams & 
                        nemo_f32(e, L.idx_k_norm_b, l.indexer_k_norm_b);
             ok = ok && nemo_w(e, L.idx_q, l.indexer_attn_q_b) && nemo_w(e, L.idx_proj, l.indexer_proj) &&
                        nemo_f32(e, L.idx_q_norm, l.indexer_q_norm) && nemo_f32(e, L.idx_q_norm_b, l.indexer_q_norm_b);
-            ok = ok && L.idx_q.type == NEMO_W_Q8_0 && L.idx_q.rows == 4*NEMO_IDX_D && L.idx_proj.type == NEMO_W_F32 &&
+            ok = ok && L.idx_q.type == NEMO_W_Q8_0 && nemo_mv_type(L.idx_k) && L.idx_q.rows == 4*NEMO_IDX_D && L.idx_proj.type == NEMO_W_F32 &&
                        L.idx_proj.rows == 4 && hp.indexer_n_head == 4;
             L.idx_slot = e->n_idx++;
             ok = ok && L.wq.rows == NEMO_ATT_H*NEMO_ATT_D && L.wk.rows == NEMO_ATT_D && L.wv.rows == NEMO_ATT_D &&
@@ -356,6 +367,7 @@ nemo_engine * nemo_engine_init(const llama_model & model, const llama_cparams & 
         }
         if (L.ffn == 1) {
             ok = ok && nemo_w(e, L.up, l.ffn_up) && nemo_w(e, L.down, l.ffn_down) && L.up.rows <= 12288;
+            ok = ok && nemo_mv_type(L.up) && L.down.type == NEMO_W_Q8_0;
         }
         if (L.ffn == 2) {
             ok = ok && (mtp || nemo_small(l.hc_moe_read, L.hc_moe_read, 3));
@@ -365,6 +377,8 @@ nemo_engine * nemo_engine_init(const llama_model & model, const llama_cparams & 
                        nemo_f32(e, L.routed_norm, l.ffn_routed_norm) &&
                        nemo_w(e, L.up_exps, l.ffn_up_exps) && nemo_w(e, L.down_exps, l.ffn_down_exps) &&
                        nemo_w(e, L.up_sh, l.ffn_up_shexp) && nemo_w(e, L.down_sh, l.ffn_down_shexp);
+            ok = ok && nemo_mv_type(L.gate_inp) && nemo_mv_type(L.lat_down) && nemo_mv_type(L.up_sh) &&
+                       L.lat_up.type == NEMO_W_Q8_0 && L.down_sh.type == NEMO_W_Q8_0;
             ok = ok && L.up_exps.type == NEMO_W_MXFP4 && L.down_exps.type == NEMO_W_MXFP4 &&
                        L.up_exps.rows % 8 == 0 && L.down_exps.rows % 8 == 0 && L.up_exps.rows <= 4096 &&
                        L.down_exps.rows == 768 && L.up_sh.rows <= 12288 && L.up_sh.rows % 32 == 0 &&
@@ -937,12 +951,14 @@ struct enc_ctx {
                 s.type = NEMO_W_MXFP4_SUM;
             }
             s.eps = e->eps_rms;
-            GGML_ASSERT(!s.part || s.type < NEMO_W_MXFP4);
-            GGML_ASSERT(s.m == 1 || s.type < NEMO_W_MXFP4);
+            const bool dense = s.type == NEMO_W_Q8_0 || s.type == NEMO_W_F32 || s.type == NEMO_W_Q6_K;
+            GGML_ASSERT(!s.part || dense);
+            GGML_ASSERT(s.m == 1 || dense);
+            GGML_ASSERT(s.type != NEMO_W_Q6_K || s.nrows % 8 == 0);
             s.tg0 = tg;
-            s.ntg = s.type == NEMO_W_MXFP4 ? s.nexp*s.nrows/8 : s.type == NEMO_W_MXFP4_SUM ? s.nrows : s.nrows/2;
+            s.ntg = s.type == NEMO_W_MXFP4 ? s.nexp*s.nrows/8 : s.type == NEMO_W_MXFP4_SUM ? s.nrows : s.type == NEMO_W_Q6_K ? s.nrows/8 : s.nrows/2;
             tg += s.ntg;
-            bytes += (uint64_t)(s.type >= NEMO_W_MXFP4 ? s.nexp : 1)*s.nrows*s.row_bytes;
+            bytes += (uint64_t)(dense ? 1 : s.nexp)*s.nrows*s.row_bytes;
         }
         run(e->p_mv, a, tg, 128);
     }

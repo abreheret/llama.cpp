@@ -284,6 +284,99 @@ static void mv_q8(constant nemo_mv_seg & s, uint t, threadgroup float * sh, usho
     }
 }
 
+// Q6_K: 8 rows per threadgroup for the M tokens. A unit is 32 weights of a row: 8 positions l of one 128 half of
+// a super-block in its 4 quarters (8 bytes of ql, 8 of ql + 32, 8 of qh). Item v = tid + 128*i is unit v%U of the
+// row pair v/U (U units per row, a multiple of 32: a simdgroup stays in one row pair)
+static inline void q6k_unit(device const uchar * sb, uint h, uint l0, thread uint (&w)[4][2], thread float (&ds)[4]) {
+    device const ushort * pa = (device const ushort *)(sb + h*64 + l0);
+    device const ushort * pb = pa + 16;
+    device const ushort * pc = (device const ushort *)(sb + 128 + h*32 + l0);
+    device const char * sc = (device const char *)(sb + 192 + h*8 + (l0 >> 4));
+    const float d = as_type<half>(*(device const ushort *)(sb + 208));
+    ds[0] = d*sc[0]; ds[1] = d*sc[2]; ds[2] = d*sc[4]; ds[3] = d*sc[6];
+    // 4 weights per word: quarter g of positions l0..l0+3 (w[g][0]) and l0+4..l0+7 (w[g][1]), values 0..63
+    for (short j = 0; j < 2; ++j) {
+        const uint a = (uint) pa[2*j] | ((uint) pa[2*j + 1] << 16);
+        const uint b = (uint) pb[2*j] | ((uint) pb[2*j + 1] << 16);
+        const uint c = (uint) pc[2*j] | ((uint) pc[2*j + 1] << 16);
+        w[0][j] = (a & 0x0F0F0F0Fu) | ((c & 0x03030303u) << 4);
+        w[1][j] = (b & 0x0F0F0F0Fu) | ((c & 0x0C0C0C0Cu) << 2);
+        w[2][j] = ((a >> 4) & 0x0F0F0F0Fu) | (c & 0x30303030u);
+        w[3][j] = ((b >> 4) & 0x0F0F0F0Fu) | ((c & 0xC0C0C0C0u) >> 2);
+    }
+}
+
+template<short M>
+static void mv_q6k(constant nemo_mv_seg & s, uint t, threadgroup float * sh, ushort tid, ushort tiisg, ushort sgitg) {
+    float scale[M];
+    for (short k = 0; k < M; ++k) {
+        scale[k] = seg_scale(s, k, sh, tid, tiisg, sgitg);
+    }
+    const uint U = s.ncols/32;
+    const uint nit = U/32;
+    float sum[4][2][M];
+    for (short i = 0; i < 4; ++i) {
+        for (short k = 0; k < M; ++k) {
+            sum[i][0][k] = 0.0f;
+            sum[i][1][k] = 0.0f;
+        }
+        if (i >= (short) nit) {
+            continue;
+        }
+        const uint v = tid + 128*i;
+        const uint p = v/U, u = v%U;
+        const uint sbi = u/8, h = (u%8)/4, l0 = (u%4)*8;
+        const uint r0 = 8*t + 2*p;
+        const uint q0 = s.rowmap ? s.rowmap[r0] : r0;
+        const uint q1 = s.rowmap ? s.rowmap[r0 + 1] : r0 + 1;
+        uint w0[4][2], w1[4][2];
+        float d0[4], d1[4];
+        q6k_unit((device const uchar *)(s.w + (ulong) q0*s.row_bytes) + sbi*210, h, l0, w0, d0);
+        q6k_unit((device const uchar *)(s.w + (ulong) q1*s.row_bytes) + sbi*210, h, l0, w1, d1);
+        for (short k = 0; k < M; ++k) {
+            device const float4 * y = (device const float4 *)(s.x + k*s.xm + sbi*256 + h*128 + l0);
+            float a0[4], a1[4];
+            for (short g = 0; g < 4; ++g) {
+                const float4 y0 = y[8*g], y1 = y[8*g + 1];
+                a0[g] = dot(float4(as_type<uchar4>(w0[g][0])) - 32.0f, y0) + dot(float4(as_type<uchar4>(w0[g][1])) - 32.0f, y1);
+                a1[g] = dot(float4(as_type<uchar4>(w1[g][0])) - 32.0f, y0) + dot(float4(as_type<uchar4>(w1[g][1])) - 32.0f, y1);
+            }
+            sum[i][0][k] = (d0[0]*a0[0] + d0[1]*a0[1]) + (d0[2]*a0[2] + d0[3]*a0[3]);
+            sum[i][1][k] = (d1[0]*a1[0] + d1[1]*a1[1]) + (d1[2]*a1[2] + d1[3]*a1[3]);
+        }
+    }
+    // sh[((k*8 + row)*nit + slot]: 8 rows, nit slots (at most 4*8*4 = 128)
+    for (short i = 0; i < 4; ++i) {
+        if (i >= (short) nit) {
+            continue;
+        }
+        const uint v0 = 32*sgitg + 128*i;
+        const uint p = v0/U, slot = (v0 - p*U)/32;
+        for (short k = 0; k < M; ++k) {
+            const float v0s = simd_sum(sum[i][0][k]);
+            const float v1s = simd_sum(sum[i][1][k]);
+            if (tiisg == 0) {
+                sh[(k*8 + 2*p + 0)*nit + slot] = v0s;
+                sh[(k*8 + 2*p + 1)*nit + slot] = v1s;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 8*M) {
+        const uint k = tid/8, r = tid%8;
+        float v = 0.0f;
+        for (uint j = 0; j < nit; ++j) {
+            v += sh[(k*8 + r)*nit + j];
+        }
+        v *= scale[k];
+        if (s.act == NEMO_ACT_RELU2) {
+            v = relu2_clamp(v);
+        }
+        const uint q = s.rowmap ? s.rowmap[8*t + r] : 8*t + r;
+        s.y[k*s.ym + q] = v;
+    }
+}
+
 // F32: 2 rows per threadgroup for the M tokens
 template<short M>
 static void mv_f32(constant nemo_mv_seg & s, uint t, threadgroup float * sh, ushort tid, ushort tiisg, ushort sgitg) {
@@ -456,7 +549,7 @@ kernel void nemo_mv(
         ushort tid   [[thread_position_in_threadgroup]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float sh[64];
+    threadgroup float sh[128];
     uint si = 0;
     while (si + 1 < a.nseg && tg >= a.seg[si + 1].tg0) {
         ++si;
@@ -478,6 +571,14 @@ kernel void nemo_mv(
                 case 2: mv_f32<2>(s, t, sh, tid, tiisg, sgitg); break;
                 case 3: mv_f32<3>(s, t, sh, tid, tiisg, sgitg); break;
                 default: mv_f32<4>(s, t, sh, tid, tiisg, sgitg); break;
+            }
+            break;
+        case NEMO_W_Q6_K:
+            switch (s.m) {
+                case 1: mv_q6k<1>(s, t, sh, tid, tiisg, sgitg); break;
+                case 2: mv_q6k<2>(s, t, sh, tid, tiisg, sgitg); break;
+                case 3: mv_q6k<3>(s, t, sh, tid, tiisg, sgitg); break;
+                default: mv_q6k<4>(s, t, sh, tid, tiisg, sgitg); break;
             }
             break;
         case NEMO_W_MXFP4: mv_mx (s, t, tiisg, sgitg);          break;
